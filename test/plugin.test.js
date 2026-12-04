@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -60,6 +67,7 @@ test(
   async () => {
     const directory = await mkdtemp(join(tmpdir(), "mayoi-prettier-test-"));
     await mkdir(join(directory, "node_modules/.bin"), { recursive: true });
+    await writeFile(join(directory, "package.json"), "{}");
     await symlink(
       process.env.MAYOI_PRETTIER,
       join(directory, "node_modules/.bin/prettier"),
@@ -83,7 +91,17 @@ test(
       });
     const host = await loadPlugin(root, {
       run: execute,
-      workspace: { root: async () => directory },
+      workspace: {
+        stat: async (filename) => {
+          try {
+            return { isDir: (await stat(filename)).isDirectory() };
+          } catch (error) {
+            if (error.code === "ENOENT") return null;
+            throw error;
+          }
+        },
+        readFile: (filename) => readFile(filename, "utf8"),
+      },
     });
     const cases = {
       "a.js": ["javascript", 'export const value="hello";'],
@@ -149,14 +167,15 @@ test(
 
 test("tool discovery prefers the project, then PATH, with explicit overrides", async () => {
   let installed = { isDir: false };
-  let cwd = "/project";
   const lookedUp = [];
   const host = await loadPlugin(root, {
     workspace: {
-      root: async () => cwd,
       stat: async (filename) => {
-        lookedUp.push(filename);
-        return installed;
+        if (filename.endsWith("/node_modules/.bin/prettier")) {
+          lookedUp.push(filename);
+          return installed;
+        }
+        return filename === "/project/package.json" ? { isDir: false } : null;
       },
     },
   });
@@ -181,8 +200,194 @@ test("tool discovery prefers the project, then PATH, with explicit overrides", a
   assert.equal(lookedUp.length, before);
 
   host.values.path = "";
-  cwd = "";
-  await invoke();
+  installed = null;
+  await host.formatters.get("prettier.format")(documentFor("/loose/a.ts"));
   assert.equal(host.calls.at(-1)[0], "prettier");
-  assert.equal(lookedUp.length, before);
+  assert.equal(host.calls.at(-1)[2].cwd, "/loose");
+  assert.equal(lookedUp.at(-1), "/loose/node_modules/.bin/prettier");
+});
+
+test("project overrides stay with their documents during concurrent formatting", async () => {
+  const host = await loadPlugin(root);
+  host.files.clear();
+  host.values.path = "/user/prettier";
+  host.values.args = ["--user-option"];
+  const a = "/projects/first app";
+  const b = "/projects/second app";
+  host.files.set(
+    `${a}/.mayoi/settings.json`,
+    JSON.stringify({
+      plugins: {
+        prettier: {
+          path: "./tools/custom formatter",
+          args: ["--config", "a rules.json"],
+        },
+      },
+    }),
+  );
+  host.files.set(
+    `${b}/.mayoi/settings.json`,
+    JSON.stringify({
+      plugins: { prettier: { path: "", args: [] } },
+    }),
+  );
+  host.files.set(`${b}/node_modules/.bin/prettier`, "");
+  const first = documentFor(`${a}/src/a.ts`, "first buffer");
+  const second = documentFor(`${b}/src/b.ts`, "second buffer");
+  second.ref.windowId = 2;
+  await Promise.all(
+    [first, second].map((document) =>
+      host.formatters.get("prettier.format")(document),
+    ),
+  );
+  const callA = host.calls.find(([, , options]) => options.cwd === a);
+  const callB = host.calls.find(([, , options]) => options.cwd === b);
+  assert.equal(callA[0], "./tools/custom formatter");
+  assert.deepEqual(Array.from(callA[1]), [
+    "--config",
+    "a rules.json",
+    "--stdin-filepath",
+    first.path,
+  ]);
+  assert.equal(callA[2].input, "first buffer");
+  assert.equal(callB[0], "./node_modules/.bin/prettier");
+  assert.deepEqual(Array.from(callB[1]), ["--stdin-filepath", second.path]);
+  assert.equal(callB[2].input, "second buffer");
+  assert.equal(host.values.path, "/user/prettier");
+  assert.deepEqual(host.values.args, ["--user-option"]);
+
+  host.files.set(
+    `${a}/.mayoi/settings.json`,
+    JSON.stringify({
+      plugins: { prettier: { args: ["--updated"] } },
+    }),
+  );
+  await host.formatters.get("prettier.format")(first);
+  assert.equal(host.calls.at(-1)[0], "/user/prettier");
+  assert.equal(host.calls.at(-1)[1][0], "--updated");
+});
+
+test("project lookup honors settings, packages, repositories and path boundaries", async (t) => {
+  const cases = [
+    {
+      name: "workspace settings above a nested package",
+      file: "/repo/packages/app/src/a.ts",
+      markers: [
+        "/repo/.mayoi/settings.json",
+        "/repo/packages/app/package.json",
+      ],
+      cwd: "/repo",
+    },
+    {
+      name: "nearest project settings",
+      file: "/repo/app/src/a.ts",
+      markers: ["/repo/.mayoi/settings.json", "/repo/app/.mayoi/settings.json"],
+      cwd: "/repo/app",
+    },
+    {
+      name: "nearest package without project settings",
+      file: "/repo/app/src/a.ts",
+      markers: ["/repo/package.json", "/repo/app/package.json", "/repo/.git"],
+      cwd: "/repo/app",
+    },
+    {
+      name: "repository boundary excludes parent preferences",
+      file: "/repo/src/a.ts",
+      markers: ["/repo/.git", "/.mayoi/settings.json"],
+      cwd: "/repo",
+    },
+    {
+      name: "standalone file",
+      file: "/scratch/src/a.ts",
+      markers: [],
+      cwd: "/scratch/src",
+    },
+    { name: "filesystem root", file: "/a.ts", markers: [], cwd: "/" },
+    {
+      name: "Windows drive",
+      file: "C:\\repo\\src\\a.ts",
+      markers: ["C:/repo/package.json"],
+      cwd: "C:/repo",
+    },
+    {
+      name: "Windows drive root",
+      file: "C:\\a.ts",
+      markers: [],
+      cwd: "C:/",
+    },
+    {
+      name: "UNC share",
+      file: "\\\\server\\share\\src\\a.ts",
+      markers: [],
+      cwd: "//server/share/src",
+    },
+    {
+      name: "SSH host",
+      file: "/ssh:other/repo/src/a.ts",
+      markers: ["/ssh:other/repo/.mayoi/settings.json"],
+      cwd: "/ssh:other/repo",
+    },
+    {
+      name: "WSL distribution",
+      file: "/wsl:Ubuntu/repo/src/a.ts",
+      markers: ["/wsl:Ubuntu/repo/package.json"],
+      cwd: "/wsl:Ubuntu/repo",
+    },
+  ];
+  for (const { name, file, markers, cwd } of cases) {
+    await t.test(name, async () => {
+      const host = await loadPlugin(root);
+      host.files.clear();
+      for (const marker of markers) host.files.set(marker, "{}");
+      host.files.set(
+        "/.mayoi/settings.json",
+        JSON.stringify({
+          plugins: { prettier: { path: "/unrelated/tool" } },
+        }),
+      );
+      // Only the repository-boundary case should see a parent preference to reject.
+      if (!markers.includes("/.mayoi/settings.json"))
+        host.files.delete("/.mayoi/settings.json");
+      host.values.path = "/user/prettier";
+      await host.formatters.get("prettier.format")(documentFor(file));
+      assert.equal(host.calls[0][0], "/user/prettier");
+      assert.equal(host.calls[0][2].cwd, cwd);
+      assert.equal(
+        host.calls[0][1].at(-1),
+        file.replace(/^\/(ssh|wsl):[^/]+/, ""),
+      );
+    });
+  }
+});
+
+test("invalid project JSON and option types fail before running the formatter", async () => {
+  for (const text of [
+    "{",
+    JSON.stringify({ plugins: { prettier: { args: "--bad" } } }),
+    JSON.stringify({ plugins: { prettier: { path: 1 } } }),
+    JSON.stringify({ plugins: { prettier: { args: [1] } } }),
+  ]) {
+    const host = await loadPlugin(root);
+    host.files.set("/project/.mayoi/settings.json", text);
+    await assert.rejects(host.formatters.get("prettier.format")(documentFor()));
+    assert.equal(host.calls.length, 0);
+  }
+});
+
+test("valid project overrides replace invalid user defaults", async () => {
+  const host = await loadPlugin(root);
+  host.values.path = 1;
+  host.values.args = "--invalid";
+  host.files.set(
+    "/project/.mayoi/settings.json",
+    JSON.stringify({
+      plugins: { prettier: { path: "project-tool", args: [] } },
+    }),
+  );
+  await host.formatters.get("prettier.format")(documentFor());
+  assert.equal(host.calls[0][0], "project-tool");
+  assert.deepEqual(Array.from(host.calls[0][1]), [
+    "--stdin-filepath",
+    "/project/src/file with spaces.ts",
+  ]);
 });

@@ -74,9 +74,9 @@ Project configuration is used with both project-local and global executables.
 Leave extra arguments empty to let the tool discover the project’s supported
 configuration files. Explicit arguments follow the tool’s own precedence rules.
 
-The plugin automatically uses `node_modules/.bin/prettier` in the open project
-first. If it is missing, it runs `prettier` on Mayoi’s PATH. To set an override
-or pass arguments, merge this into your **Mayoi user `settings.json`**:
+The plugin prefers the document's project `node_modules/.bin/prettier`, then
+`prettier` on Mayoi’s PATH. To set defaults, merge this into your
+**Mayoi user `settings.json`**:
 
 ```json
 {
@@ -88,6 +88,27 @@ or pass arguments, merge this into your **Mayoi user `settings.json`**:
   }
 }
 ```
+
+To override these options for one project, put the same `plugins.prettier`
+object in that project's `.mayoi/settings.json`. Project options override user
+settings; arrays replace the user arguments.
+
+When both formatter plugins are installed, choose `prettier.format` in this
+project's `formatters`. To keep Oxlint off in this project, also add:
+
+```json
+{
+  "plugins": {
+    "oxc": {
+      "lintEnabled": false
+    }
+  }
+}
+```
+
+Keep `.mayoi/settings.json` at the intended project root. Without it, the
+nearest `package.json` determines the project, or the repository root if there
+is no package. Standalone files use their own directory.
 
 Leave `path` empty or omit it for automatic selection. An explicit path or
 command name takes priority and pins that tool. Local execution errors are
